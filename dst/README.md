@@ -1,67 +1,43 @@
-# MSC Pipeline — DTU Computerome
+# DST pipeline
 
-Self-contained fairness-aware ML pipeline. Place this folder on the cluster and run.
+Single-file pipeline used for the real-world validation inside the Statistics Denmark (DST) research environment. The registry data never left DST and is not in this repository. Only aggregated results appear in the thesis.
 
-## Contents
+## Files
 
 | File | Purpose |
 |---|---|
-| `megascript.py` | Full pipeline: dataset generation → LR/XGB/TabPFN/FT-Transformer → fairness metrics → figures |
+| `megascript/megascript2.0.txt` | Full pipeline: LR, XGBoost, TabPFN and FT-Transformer, subgroup fairness metrics, figures. Rename to `megascript.py` to run. |
 | `requirements.txt` | Python dependencies |
-| `Student Depression Dataset.csv` | Input dataset |
 
-All outputs are written to `results/` next to the script.
+## Input
 
-## Setup
+Put the script, `requirements.txt` and exactly one `.csv` in the same folder. The script stops if it finds zero or several.
 
-```bash
-conda create -n msc_run python=3.11 -y
-conda activate msc_run
-pip install -r requirements.txt
-```
+- Target: `MDDdx` (0/1).
+- Dropped: `PNR`, and `id` if present.
+- All other columns are features.
+- Subgroup columns, also kept as features: `sex` (Male, Female, other) and `income_rank` (1 to 4).
 
 ## Running
 
 ```bash
-# 1. Verify the environment first (fast, ~30s)
-python megascript.py --smoke-only
-
-# 2. Full run
-python megascript.py
+pip install -r requirements.txt
+python megascript.py --smoke-only           # check the environment
+python megascript.py --test-rows 100        # fast end-to-end test
+python megascript.py                        # full run: train, eval, plot
+python megascript.py --phases eval plot     # rerun from saved predictions
 ```
 
-Decisions (GPU/CPU, config chosen, row counts) are logged to `megascript.log`.
+GPU is detected with a real CUDA op. With a GPU the FT-Transformer uses the larger config (d_token 128, 3 layers), otherwise the small one (d_token 64, 2 layers). TabPFN trains on at most 250 rows.
 
-## GPU behaviour
+## Output
 
-| | CPU | GPU (CUDA) |
-|---|---|---|
-| TabPFN max training rows | 250 | 10 000 |
-| FT-Transformer config | SMALL (40 epochs, d=64) | BIG (60 epochs, d=128) |
-| Estimated runtime | ~4 h | ~2 h |
-
-GPU is auto-detected via a real `torch.matmul` op (catches driver mismatches).
-
-## Output structure
+Written next to the script:
 
 ```
+megascript.log      device, config and row-count decisions
 results/
-├── datasets/            — 3 generated CSVs (Baseline, latentMDD, latentMDD+SES)
-├── outputs/
-│   ├── lr/              — predictions + metric tables
-│   ├── xgb/
-│   ├── tabpfn/
-│   ├── fttransformer/
-│   └── tables/          — combined per-metric tables (all 4 models)
-└── plots/
-    ├── by_metric/        — {AUROC,AUPRG,EUR}_{lr,xgb,tabpfn,fttransformer}.pdf
-    ├── performance/      — AUROC+AUPRG heatmap per model
-    ├── genderdiff/       — EUR heatmap per model
-    └── calibration/      — calibration curves per model
+  predictions/      per-model test predictions
+  tables/           AUROC, AUPRG, DRMSCE and EUR per subgroup
+  plots/            calibration curves, metric comparison, per-metric heatmaps (PDF)
 ```
-
-## Troubleshooting
-
-- **Smoke test fails on a package**: `pip install -r requirements.txt` again, or check the `megascript.log` for the specific import error.
-- **TabPFN slow on CPU**: expected — it loads a large pretrained transformer. The 250-row CPU cap keeps it manageable.
-- **OOM on GPU**: reduce `TABPFN_MAX_ROWS` at the top of `megascript.py` (default 10 000).
