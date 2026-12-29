@@ -1,0 +1,17 @@
+{
+  "model": "fttransformer",
+  "max_train_rows": null,
+  "epochs": 40,
+  "batch_size": 64,
+  "lr": 0.001,
+  "weight_decay": 1e-05,
+  "d_token": 64,
+  "n_layers": 2,
+  "n_heads": 8,
+  "dropout": 0.1,
+  "patience": 8,
+  "val_size": 0.2,
+  "test_size": 0.2,
+  "seed": 42,
+  "smoke_test": false
+}

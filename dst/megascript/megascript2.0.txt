@@ -1,0 +1,1206 @@
+#!/usr/bin/env python3
+"""
+megascript.py — Full MSC Fairness-Aware ML Pipeline
+
+Place this file, requirements.txt, and exactly one .csv (the input dataset)
+in the same directory, then run:
+
+    python megascript.py                      # full run (train + eval + plot)
+    python megascript.py --phases train       # training only
+    python megascript.py --phases eval        # evaluation only (from saved predictions)
+    python megascript.py --phases plot        # plotting only (from saved tables/predictions)
+    python megascript.py --phases train eval  # train + evaluate, skip plots
+    python megascript.py --smoke-only         # smoke test only (verify env before long run)
+    python megascript.py --test-rows 100      # fast end-to-end test
+
+Target column : MDDdx  (0/1 binary)
+Dropped cols  : PNR (ID), id (if present)
+All other columns are used as features.
+
+Optional columns used for subgroup analysis (remain as features too):
+  sex          — values "Male" / "Female" / anything else → "Other"
+  income_rank  — values 1–4
+
+Outputs go to results/ in the same directory as this script.
+Decisions (device, config, row counts) are logged to megascript.log.
+"""
+
+from __future__ import annotations
+
+import os
+# Prevent dual-OMP deadlock (libiomp5 + libomp) on macOS Intel with conda-installed PyTorch.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import argparse
+import copy
+import json
+import logging
+import random
+import sys
+import time
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.calibration import calibration_curve
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import precision_recall_curve, roc_auc_score
+from sklearn.model_selection import StratifiedShuffleSplit, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+from xgboost import XGBClassifier
+
+try:
+    import torch
+    from torch import nn
+    from torch.utils.data import DataLoader, TensorDataset
+    _TORCH_AVAILABLE = True
+except ImportError:
+    _TORCH_AVAILABLE = False
+
+try:
+    from tabpfn import TabPFNClassifier
+    _TABPFN_AVAILABLE = True
+except ImportError:
+    _TABPFN_AVAILABLE = False
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONSTANTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+ROOT = Path(__file__).parent.resolve()
+
+TARGET_COL = "MDDdx"
+ID_COLS    = {"id", "PNR"}      # always dropped from features
+METRICS    = ["AUROC", "AUPRG", "DRMSCE", "EUR"]
+ALL_MODELS = ["lr", "xgb", "tabpfn", "fttransformer"]
+MODEL_DISP = {
+    "lr": "LR", "xgb": "XGB",
+    "tabpfn": "TabPFN", "fttransformer": "FT-Transformer",
+}
+
+HEATMAP_METRICS = ["AUROC", "AUPRG", "EUR"]
+METRIC_CMAPS = {"AUROC": "rocket", "AUPRG": "rocket", "EUR": "rocket"}
+HEATMAP_COL_ORDER = [
+    "overall", "male", "female",
+    "male_SES1", "male_SES2", "male_SES3", "male_SES4",
+    "female_SES1", "female_SES2", "female_SES3", "female_SES4",
+]
+HEATMAP_COL_LABELS = {
+    "overall": "overall", "male": "male", "female": "female",
+    "male_SES1": "male_SES1", "male_SES2": "male_SES2",
+    "male_SES3": "male_SES3", "male_SES4": "male_SES4",
+    "female_SES1": "female_SES1", "female_SES2": "female_SES2",
+    "female_SES3": "female_SES3", "female_SES4": "female_SES4",
+}
+
+FT_BIG_CONFIG = {
+    "epochs": 60, "batch_size": 256, "lr": 0.0001, "weight_decay": 1e-5,
+    "d_token": 128, "n_layers": 3, "n_heads": 8, "dropout": 0.2,
+    "patience": 10, "val_size": 0.2, "test_size": 0.2, "seed": 42,
+}
+FT_SMALL_CONFIG = {
+    "epochs": 40, "batch_size": 64, "lr": 0.001, "weight_decay": 1e-5,
+    "d_token": 64, "n_layers": 2, "n_heads": 8, "dropout": 0.1,
+    "patience": 8, "val_size": 0.2, "test_size": 0.2, "seed": 42,
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LOGGING
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _setup_logging():
+    log_path = ROOT / "megascript.log"
+    fmt = "%(asctime)s [%(levelname)s] %(message)s"
+    logging.basicConfig(
+        level=logging.INFO,
+        format=fmt,
+        handlers=[
+            logging.FileHandler(log_path, mode="w"),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+    return logging.getLogger("megascript")
+
+LOG = _setup_logging()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# OUTPUT DIRECTORIES
+# ══════════════════════════════════════════════════════════════════════════════
+
+RESULTS_DIR     = ROOT / "results"
+PREDICTIONS_DIR = RESULTS_DIR / "predictions"
+TABLES_DIR      = RESULTS_DIR / "tables"
+PLOTS_DIR       = RESULTS_DIR / "plots"
+
+ALL_OUTPUT_DIRS = [PREDICTIONS_DIR, TABLES_DIR, PLOTS_DIR]
+
+def make_output_dirs():
+    for d in ALL_OUTPUT_DIRS:
+        d.mkdir(parents=True, exist_ok=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GPU DETECTION
+# ══════════════════════════════════════════════════════════════════════════════
+
+def detect_gpu():
+    """Probe GPU with a real matmul op to catch driver mismatches."""
+    if not _TORCH_AVAILABLE:
+        LOG.info("GPU: torch not available — CPU only")
+        return False
+    if not torch.cuda.is_available():
+        LOG.info("GPU: not detected — using CPU")
+        return False
+    try:
+        a = torch.zeros(2, 2).cuda()
+        _ = torch.matmul(a, a)
+        name = torch.cuda.get_device_name(0)
+        LOG.info(f"GPU: AVAILABLE and working — {name}")
+        return True
+    except Exception as e:
+        LOG.warning(f"GPU: detected but failed real op ({e}) — falling back to CPU")
+        return False
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CSV DISCOVERY
+# ══════════════════════════════════════════════════════════════════════════════
+
+def discover_csv():
+    csvs = [c for c in ROOT.glob("*.csv") if "results" not in str(c)]
+    if len(csvs) == 0:
+        raise FileNotFoundError(f"No .csv file found in {ROOT}")
+    if len(csvs) > 1:
+        raise FileNotFoundError(
+            f"Multiple .csv files found: {[c.name for c in csvs]}. "
+            "Place exactly one input CSV at root."
+        )
+    LOG.info(f"Input CSV: {csvs[0].name}")
+    return csvs[0]
+
+def validate_csv(df):
+    if TARGET_COL not in df.columns:
+        raise ValueError(
+            f"Required column missing: '{TARGET_COL}'. "
+            f"CSV must contain the target column '{TARGET_COL}' (0/1)."
+        )
+
+# ══════════════════════════════════════════════════════════════════════════════
+# METRIC HELPERS  (verbatim from train_ctrl_lr_xgb.py — sklearn + numpy only)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def auroc_score_safe(y_true, y_prob):
+    if np.sum(y_true == 1) == 0 or np.sum(y_true == 0) == 0:
+        return np.nan
+    return float(roc_auc_score(y_true, y_prob))
+
+def auprg_score_safe(y_true, y_prob):
+    if np.sum(y_true == 1) == 0 or np.sum(y_true == 0) == 0:
+        return np.nan
+    precision, recall, _ = precision_recall_curve(y_true, y_prob, pos_label=1)
+    prevalence = float(np.mean(y_true == 1))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pg = (precision[:-1] - prevalence) / ((1 - prevalence) * precision[:-1])
+        rg = (recall[:-1]    - prevalence) / ((1 - prevalence) * recall[:-1])
+    msk = np.isfinite(pg) & np.isfinite(rg) & (rg >= 0) & (rg <= 1)
+    if np.sum(msk) < 2:
+        return np.nan
+    rg, pg = rg[msk], pg[msk]
+    order = np.argsort(rg)
+    rg, pg = rg[order], pg[order]
+    fn = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+    return float(fn(y=pg, x=rg))
+
+def _eq_mass_bins(probs, num_bins=100):
+    q = np.arange(1 / num_bins, 1 + 1e-7, 1 / num_bins)
+    bins = np.unique(np.quantile(probs, q))
+    if len(bins) == 0:
+        return np.array([]), np.array([])
+    idx = np.clip(np.searchsorted(bins, probs), 0, len(bins) - 1)
+    used, counts = np.unique(idx, return_counts=True)
+    return bins[used].astype(float), counts.astype(int)
+
+def _bin_data(data, bins):
+    idx = np.searchsorted(bins, data[:, 0])
+    s = np.argsort(idx)
+    splits = np.searchsorted(idx[s], list(range(1, len(bins))))
+    return np.split(data[s], splits)
+
+def _unbiased_l2_ce(binned, abort_monotonic=False):
+    def bin_err(d):
+        if len(d) < 2:
+            raise ValueError("Too few values in bin.")
+        diff = abs(np.mean(d[:, 0]) - np.mean(d[:, 1])) ** 2
+        var  = np.mean(d[:, 1]) * (1 - np.mean(d[:, 1])) / (len(d) - 1)
+        return diff - var
+    if abort_monotonic:
+        last = 0.0
+        for bd in binned:
+            if len(bd) == 0:
+                continue
+            inc = float(np.mean(bd[:, 1]))
+            if inc < last:
+                raise ValueError("Non-monotonic")
+            last = inc
+    sizes = np.array([len(x) for x in binned], dtype=float)
+    p = sizes / np.sum(sizes)
+    e = np.array([bin_err(x) for x in binned], dtype=float)
+    return float(max(np.dot(p, e), 0.0) ** 0.5)
+
+def drmsce_score_safe(y_true, y_prob):
+    if len(y_true) < 10 or np.sum(y_true == 1) == 0 or np.sum(y_true == 0) == 0:
+        return np.nan
+    y_true = np.asarray(y_true, dtype=float)
+    y_prob = np.asarray(y_prob, dtype=float)
+    data = np.column_stack([y_prob, y_true])
+    def try_bins(n, mon):
+        t, _ = _eq_mass_bins(y_prob, num_bins=n)
+        if len(t) == 0:
+            raise ValueError("No thresholds")
+        return _unbiased_l2_ce(_bin_data(data, t), abort_monotonic=mon)
+    upper = min(min(int(round(len(y_prob) / 10)), len(np.unique(y_prob))), 100)
+    if upper < 1:
+        return np.nan
+    curr, lower, err = min(10, upper), 1, np.nan
+    while not (lower == upper == curr):
+        try:
+            err = try_bins(curr, mon=True)
+        except ValueError:
+            upper = curr - 1
+            curr  = int(round(lower + (upper - lower) / 2))
+        else:
+            lower = curr
+            curr  = min(curr * 2, int(round(lower + (upper - lower) / 2)))
+        curr = min(upper, max(lower + 1, curr))
+        if upper < lower:
+            break
+    if curr == 1:
+        try:
+            err = try_bins(curr, mon=False)
+        except ValueError:
+            return np.nan
+    return float(err) if np.isfinite(err) else np.nan
+
+def eur_score_safe(y_true, y_prob, group_mask):
+    y_true     = np.asarray(y_true,     dtype=int)
+    y_prob     = np.asarray(y_prob,     dtype=float)
+    group_mask = np.asarray(group_mask, dtype=bool)
+    if len(y_true) == 0 or np.sum(y_true) == 0 or np.sum(group_mask) == 0:
+        return np.nan
+    target = np.sum(y_true[group_mask]) / np.sum(y_true)
+    if not np.isfinite(target) or target <= 0:
+        return np.nan
+    u, vc = np.unique(y_prob, return_counts=True)
+    if len(u) >= 100:
+        thresholds, weights = _eq_mass_bins(y_prob, num_bins=100)
+        if len(thresholds) == 0:
+            return np.nan
+        weights = weights.astype(float)
+    else:
+        thresholds, weights = u, vc.astype(float)
+    lo = int(round((len(thresholds) - 1) * 0.5))
+    hi = int(round((len(thresholds) - 1) * 1.0))
+    thresholds, weights = thresholds[lo:hi], weights[lo:hi]
+    if len(thresholds) == 0:
+        return np.nan
+    obs = np.array([
+        np.sum((y_prob >= t) & group_mask) / max(np.sum(y_prob >= t), 1)
+        for t in thresholds
+    ], dtype=float)
+    obs[np.sum(y_prob >= thresholds[:, None], axis=1) == 0] = np.nan
+    rel   = np.minimum(obs / target, 1.0)
+    valid = ~np.isnan(rel)
+    if not np.any(valid):
+        return np.nan
+    return float(np.sum(rel[valid] * weights[valid]) / np.sum(weights[valid]))
+
+def compute_subgroup_metrics(y_true, y_prob, eval_df):
+    """Compute metrics for overall + sex + income_rank subgroups (if columns present)."""
+    sex_arr    = eval_df["sex"].values         if "sex"         in eval_df.columns else None
+    income_arr = eval_df["income_rank"].values if "income_rank" in eval_df.columns else None
+
+    subgroups: dict = {"overall": np.ones(len(y_true), dtype=bool)}
+
+    if sex_arr is not None:
+        subgroups["male"]   = sex_arr == "Male"
+        subgroups["female"] = sex_arr == "Female"
+
+        if income_arr is not None:
+            inc_num = pd.to_numeric(pd.Series(income_arr), errors="coerce").fillna(-1).astype(int).values
+            for sex_val, sex_label in [("Male", "male"), ("Female", "female")]:
+                for ir in range(1, 5):
+                    subgroups[f"{sex_label}_SES{ir}"] = (sex_arr == sex_val) & (inc_num == ir)
+
+    results = {}
+    for col, mask in subgroups.items():
+        mask = np.asarray(mask, dtype=bool)
+        if np.sum(mask) == 0:
+            results[col] = {m: np.nan for m in METRICS}
+            continue
+        yt, yp = y_true[mask], y_prob[mask]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            results[col] = {
+                "AUROC":  auroc_score_safe(yt, yp),
+                "AUPRG":  auprg_score_safe(yt, yp),
+                "DRMSCE": drmsce_score_safe(yt, yp),
+                "EUR":    eur_score_safe(y_true, y_prob, mask) if col != "overall" else np.nan,
+            }
+    return results
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FT-TRANSFORMER MODEL  (verbatim from train_ctrl_fttransformer.py)
+# ══════════════════════════════════════════════════════════════════════════════
+
+if _TORCH_AVAILABLE:
+    def set_seed(seed):
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
+    class FTTransformerBinary(nn.Module):
+        def __init__(self, n_num, cat_cards, d_token, n_layers, n_heads, dropout):
+            super().__init__()
+            self.n_num = n_num
+            self.n_cat = len(cat_cards)
+            if n_heads < 1 or d_token % n_heads != 0:
+                raise ValueError("d_token must be divisible by n_heads.")
+            if n_num > 0:
+                self.num_w = nn.Parameter(torch.empty(n_num, d_token))
+                self.num_b = nn.Parameter(torch.empty(n_num, d_token))
+                nn.init.xavier_uniform_(self.num_w)
+                nn.init.zeros_(self.num_b)
+            else:
+                self.num_w = self.num_b = None
+            self.cat_emb = nn.ModuleList(
+                [nn.Embedding(c + 1, d_token) for c in cat_cards]
+            )
+            self.cls   = nn.Parameter(torch.zeros(1, 1, d_token))
+            enc_layer  = nn.TransformerEncoderLayer(
+                d_model=d_token, nhead=n_heads, dim_feedforward=d_token * 4,
+                dropout=dropout, activation="gelu", batch_first=True,
+            )
+            self.transformer = nn.TransformerEncoder(enc_layer, num_layers=n_layers)
+            self.norm = nn.LayerNorm(d_token)
+            self.head = nn.Linear(d_token, 1)
+
+        def forward(self, x_num, x_cat):
+            blocks = []
+            if self.n_num > 0:
+                blocks.append(x_num.unsqueeze(-1) * self.num_w.unsqueeze(0)
+                               + self.num_b.unsqueeze(0))
+            if self.n_cat > 0:
+                blocks.append(torch.cat(
+                    [e(x_cat[:, i]).unsqueeze(1) for i, e in enumerate(self.cat_emb)], dim=1
+                ))
+            if not blocks:
+                raise ValueError("No features.")
+            x   = torch.cat(blocks, dim=1)
+            x   = torch.cat([self.cls.expand(x.shape[0], -1, -1), x], dim=1)
+            x   = self.transformer(x)
+            x   = self.norm(x[:, 0, :])
+            return self.head(x).squeeze(1)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PREPROCESSING HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_sklearn_preprocessor(X):
+    cat_cols = X.select_dtypes(include=["object", "string", "category", "bool"]).columns.tolist()
+    num_cols = [c for c in X.columns if c not in cat_cols]
+    return ColumnTransformer([
+        ("num", Pipeline([("imp", SimpleImputer(strategy="median"))]), num_cols),
+        ("cat", Pipeline([
+            ("imp",    SimpleImputer(strategy="most_frequent")),
+            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]), cat_cols),
+    ])
+
+def fit_ftt_preprocessors(df_train, num_cols, cat_cols):
+    num_med, num_mean, num_std = {}, {}, {}
+    for col in num_cols:
+        v = pd.to_numeric(df_train[col], errors="coerce")
+        m = float(v.median()) if v.notna().any() else 0.0
+        v = v.fillna(m)
+        mu = float(v.mean()) if len(v) else 0.0
+        sd = float(v.std(ddof=0)) if len(v) else 1.0
+        if not np.isfinite(sd) or sd == 0:
+            sd = 1.0
+        num_med[col], num_mean[col], num_std[col] = m, mu, sd
+    cat_maps = {}
+    for col in cat_cols:
+        cats = sorted(df_train[col].astype(str).fillna("MISSING").unique().tolist())
+        cat_maps[col] = {c: i + 1 for i, c in enumerate(cats)}
+    return num_med, num_mean, num_std, cat_maps
+
+def transform_ftt(df, num_cols, cat_cols, num_med, num_mean, num_std, cat_maps):
+    if num_cols:
+        xn = np.zeros((len(df), len(num_cols)), dtype=np.float32)
+        for i, col in enumerate(num_cols):
+            v = pd.to_numeric(df[col], errors="coerce").fillna(num_med[col]).astype(float)
+            xn[:, i] = ((v - num_mean[col]) / num_std[col]).to_numpy(dtype=np.float32)
+    else:
+        xn = np.zeros((len(df), 0), dtype=np.float32)
+    if cat_cols:
+        xc = np.zeros((len(df), len(cat_cols)), dtype=np.int64)
+        for i, col in enumerate(cat_cols):
+            v = df[col].astype(str).fillna("MISSING")
+            xc[:, i] = np.array([cat_maps[col].get(s, 0) for s in v], dtype=np.int64)
+    else:
+        xc = np.zeros((len(df), 0), dtype=np.int64)
+    return xn, xc
+
+def ftt_val_loss(model, loader, device):
+    model.eval()
+    crit = nn.BCEWithLogitsLoss()
+    losses = []
+    with torch.no_grad():
+        for xn, xc, y in loader:
+            loss = crit(model(xn.to(device), xc.to(device)), y.to(device))
+            losses.append(float(loss.detach().cpu()))
+    return float(np.mean(losses)) if losses else np.nan
+
+def prepare_feature_df(df):
+    drop = ID_COLS | {TARGET_COL}
+    return df.drop(columns=[c for c in drop if c in df.columns])
+
+def do_train_test_split(df, feature_df, test_size=0.2, seed=42, smoke_test=False):
+    y      = df[TARGET_COL].astype(int)
+    sex    = df["sex"].copy()        if "sex"         in df.columns else None
+    income = df["income_rank"].copy() if "income_rank" in df.columns else None
+
+    if smoke_test or len(df) < 30:
+        tsz = min(7 / len(df), 0.5)
+        strat = y if y.nunique() > 1 else None
+        try:
+            Xtr, Xte, ytr, yte = train_test_split(
+                feature_df, y, test_size=tsz, random_state=seed, stratify=strat)
+        except ValueError:
+            Xtr, Xte, ytr, yte = train_test_split(
+                feature_df, y, test_size=tsz, random_state=seed)
+    else:
+        if sex is not None:
+            key = sex.astype(str) + "_" + y.astype(str)
+        else:
+            key = y.astype(str)
+        try:
+            Xtr, Xte, ytr, yte = train_test_split(
+                feature_df, y, test_size=test_size, random_state=seed, stratify=key)
+        except ValueError:
+            Xtr, Xte, ytr, yte = train_test_split(
+                feature_df, y, test_size=test_size, random_state=seed, stratify=y)
+
+    tidx = Xte.index
+    meta = pd.DataFrame(index=tidx)
+    if sex is not None:
+        meta["sex"] = sex.loc[tidx].values
+    if income is not None:
+        meta["income_rank"] = pd.to_numeric(income.loc[tidx], errors="coerce").values
+    return Xtr, Xte, ytr, yte, meta
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TRAINING — LR + XGB
+# ══════════════════════════════════════════════════════════════════════════════
+
+def train_lr_xgb(raw_df, smoke_test=False):
+    LOG.info("Training LR and XGBoost...")
+    df = raw_df.copy()
+    df[TARGET_COL] = df[TARGET_COL].astype(int)
+    if smoke_test:
+        df = df.head(15).copy()
+        if df[TARGET_COL].nunique() < 2:
+            df.loc[df.index[0], TARGET_COL] = 1 - df.loc[df.index[0], TARGET_COL]
+
+    fdf = prepare_feature_df(df)
+    Xtr, Xte, ytr, yte, meta = do_train_test_split(df, fdf, smoke_test=smoke_test)
+    ytrue = yte.to_numpy().astype(int)
+
+    for mname, clf_raw in [
+        ("lr",  LogisticRegression(max_iter=2000, solver="liblinear", random_state=42)),
+        ("xgb", XGBClassifier(
+            objective="binary:logistic", eval_metric="logloss",
+            random_state=42, n_estimators=300, learning_rate=0.05,
+            max_depth=5, subsample=0.9, colsample_bytree=0.9,
+            n_jobs=-1, verbosity=0,
+        )),
+    ]:
+        try:
+            prep = build_sklearn_preprocessor(Xtr)
+            clf  = Pipeline([("prep", prep), ("model", clf_raw)])
+            LOG.info(f"  Fitting {mname.upper()} on {len(Xtr)} rows...")
+            clf.fit(Xtr, ytr)
+            yprob = clf.predict_proba(Xte)[:, 1]
+            pred_df = meta.copy()
+            pred_df["y_true"] = ytrue
+            pred_df["y_prob"] = yprob
+            out = PREDICTIONS_DIR / f"{mname}_predictions.csv"
+            pred_df.to_csv(out, index=False)
+            LOG.info(f"  {mname.upper()} predictions saved → {out.name}")
+        except Exception as e:
+            LOG.error(f"  {mname.upper()} FAILED: {e}", exc_info=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TRAINING — TabPFN
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _make_tabpfn(device, n_est, seed, ignore_limits=False):
+    try:
+        from tabpfn.constants import ModelVersion
+        return TabPFNClassifier.create_default_for_version(
+            version=ModelVersion.V2,
+            device=device,
+            n_estimators=n_est,
+            ignore_pretraining_limits=ignore_limits,
+            random_state=seed,
+        )
+    except Exception:
+        return TabPFNClassifier(
+            device=device,
+            n_estimators=n_est,
+            random_state=seed,
+        )
+
+def train_tabpfn(raw_df, has_gpu, smoke_test=False, max_rows=250):
+    if not _TABPFN_AVAILABLE:
+        LOG.warning("TabPFN not installed — skipping")
+        return
+    device = "cuda" if has_gpu else "cpu"
+    LOG.info(f"Training TabPFN (device={device}, max_train_rows={max_rows})...")
+
+    df = raw_df.copy()
+    df[TARGET_COL] = df[TARGET_COL].astype(int)
+    if smoke_test:
+        df = df.head(15).copy()
+        if df[TARGET_COL].nunique() < 2:
+            df.loc[df.index[0], TARGET_COL] = 1 - df.loc[df.index[0], TARGET_COL]
+
+    fdf = prepare_feature_df(df)
+    Xtr, Xte, ytr, yte, meta = do_train_test_split(df, fdf, smoke_test=smoke_test)
+
+    if not smoke_test and len(Xtr) > max_rows:
+        try:
+            idx, _ = next(StratifiedShuffleSplit(
+                n_splits=1, train_size=max_rows, random_state=42,
+            ).split(Xtr, ytr))
+        except ValueError:
+            idx = np.random.RandomState(42).choice(len(Xtr), max_rows, replace=False)
+        Xtr = Xtr.iloc[idx].reset_index(drop=True)
+        ytr = ytr.iloc[idx].reset_index(drop=True)
+        LOG.info(f"  Subsampled to {len(Xtr)} rows")
+
+    prep    = build_sklearn_preprocessor(Xtr)
+    Xtr_p   = prep.fit_transform(Xtr)
+    Xte_p   = prep.transform(Xte)
+
+    try:
+        clf = _make_tabpfn(device, n_est=4, seed=42, ignore_limits=smoke_test)
+        LOG.info(f"  Fitting TabPFN on {len(Xtr_p)} rows...")
+        clf.fit(Xtr_p, ytr.to_numpy())
+        yprob = clf.predict_proba(Xte_p)[:, 1]
+        ytrue = yte.to_numpy().astype(int)
+        pred_df = meta.copy()
+        pred_df["y_true"] = ytrue
+        pred_df["y_prob"] = yprob
+        out = PREDICTIONS_DIR / "tabpfn_predictions.csv"
+        pred_df.to_csv(out, index=False)
+        LOG.info(f"  TabPFN predictions saved → {out.name}")
+    except Exception as e:
+        LOG.error(f"  TabPFN FAILED: {e}", exc_info=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TRAINING — FT-Transformer
+# ══════════════════════════════════════════════════════════════════════════════
+
+def train_fttransformer(raw_df, has_gpu, smoke_test=False):
+    if not _TORCH_AVAILABLE:
+        LOG.warning("torch not installed — skipping FT-Transformer")
+        return
+    device_str = "cuda" if has_gpu else "cpu"
+    cfg = FT_BIG_CONFIG if has_gpu else FT_SMALL_CONFIG
+    LOG.info(f"Training FT-Transformer (device={device_str}, "
+             f"config={'BIG' if has_gpu else 'SMALL'}, "
+             f"epochs={cfg['epochs']}, d_token={cfg['d_token']})...")
+    device = torch.device(device_str)
+    set_seed(cfg["seed"])
+
+    df = raw_df.copy()
+    df[TARGET_COL] = df[TARGET_COL].astype(int)
+    if smoke_test:
+        df = df.head(15).copy()
+        if df[TARGET_COL].nunique() < 2:
+            df.loc[df.index[0], TARGET_COL] = 1 - df.loc[df.index[0], TARGET_COL]
+
+    fdf = prepare_feature_df(df)
+    Xtr, Xte, ytr, yte, meta = do_train_test_split(
+        df, fdf, test_size=cfg["test_size"], seed=cfg["seed"], smoke_test=smoke_test)
+
+    actual_epochs   = 3 if smoke_test else cfg["epochs"]
+    actual_patience = 3 if smoke_test else cfg["patience"]
+
+    val_strat = ytr if ytr.nunique() > 1 and len(ytr) >= 10 else None
+    try:
+        Xsub, Xval, ysub, yval = train_test_split(
+            Xtr, ytr, test_size=cfg["val_size"],
+            random_state=cfg["seed"], stratify=val_strat)
+    except ValueError:
+        Xsub, Xval, ysub, yval = train_test_split(
+            Xtr, ytr, test_size=cfg["val_size"], random_state=cfg["seed"])
+
+    cat_cols = fdf.select_dtypes(
+        include=["object", "string", "category", "bool"]
+    ).columns.tolist()
+    num_cols = [c for c in fdf.columns if c not in cat_cols]
+
+    nm, nmu, nsd, cmap = fit_ftt_preprocessors(Xsub, num_cols, cat_cols)
+    xn_sub, xc_sub = transform_ftt(Xsub, num_cols, cat_cols, nm, nmu, nsd, cmap)
+    xn_val, xc_val = transform_ftt(Xval, num_cols, cat_cols, nm, nmu, nsd, cmap)
+    xn_te,  xc_te  = transform_ftt(Xte,  num_cols, cat_cols, nm, nmu, nsd, cmap)
+
+    y_sub_np = ysub.to_numpy().astype(np.float32)
+    y_val_np = yval.to_numpy().astype(np.float32)
+    eff_bs   = min(cfg["batch_size"], max(1, len(Xsub)))
+
+    tr_ds = TensorDataset(
+        torch.from_numpy(xn_sub), torch.from_numpy(xc_sub),
+        torch.from_numpy(y_sub_np))
+    val_ds = TensorDataset(
+        torch.from_numpy(xn_val), torch.from_numpy(xc_val),
+        torch.from_numpy(y_val_np))
+    tr_loader  = DataLoader(tr_ds,  batch_size=eff_bs, shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=eff_bs, shuffle=False)
+
+    try:
+        model = FTTransformerBinary(
+            n_num=len(num_cols),
+            cat_cards=[len(cmap[c]) for c in cat_cols],
+            d_token=cfg["d_token"], n_layers=cfg["n_layers"],
+            n_heads=cfg["n_heads"], dropout=cfg["dropout"],
+        ).to(device)
+        crit      = nn.BCEWithLogitsLoss()
+        opt       = torch.optim.AdamW(model.parameters(),
+                                      lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+        best_sd   = None
+        best_val  = np.inf
+        no_imp    = 0
+
+        LOG.info(f"  Training FTT on {len(Xsub)} subtrain rows, "
+                 f"{actual_epochs} epochs...")
+        for ep in range(actual_epochs):
+            model.train()
+            ep_losses = []
+            for xn, xc, y in tr_loader:
+                opt.zero_grad()
+                loss = crit(model(xn.to(device), xc.to(device)), y.to(device))
+                loss.backward()
+                opt.step()
+                ep_losses.append(float(loss.detach().cpu()))
+            tr_loss  = float(np.mean(ep_losses)) if ep_losses else np.nan
+            val_loss = ftt_val_loss(model, val_loader, device)
+            LOG.info(f"  Ep {ep+1}/{actual_epochs} train={tr_loss:.4f} val={val_loss:.4f}")
+            if val_loss < best_val:
+                best_val, best_sd, no_imp = val_loss, copy.deepcopy(model.state_dict()), 0
+            else:
+                no_imp += 1
+                if no_imp >= actual_patience:
+                    LOG.info("  Early stopping.")
+                    break
+
+        if best_sd is not None:
+            model.load_state_dict(best_sd)
+        model.eval()
+        with torch.no_grad():
+            logits = model(torch.from_numpy(xn_te).to(device),
+                           torch.from_numpy(xc_te).to(device))
+            yprob = torch.sigmoid(logits).detach().cpu().numpy().astype(float)
+        ytrue = yte.to_numpy().astype(int)
+
+        pred_df = meta.copy()
+        pred_df["y_true"] = ytrue
+        pred_df["y_prob"] = yprob
+        out = PREDICTIONS_DIR / "fttransformer_predictions.csv"
+        pred_df.to_csv(out, index=False)
+        LOG.info(f"  FTT predictions saved → {out.name}")
+    except Exception as e:
+        LOG.error(f"  FTT FAILED: {e}", exc_info=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# EVALUATION
+# ══════════════════════════════════════════════════════════════════════════════
+
+def evaluate_model(model_name):
+    pred_path = PREDICTIONS_DIR / f"{model_name}_predictions.csv"
+    if not pred_path.is_file():
+        LOG.warning(f"  [SKIP] no predictions found for {model_name} ({pred_path.name})")
+        return
+    try:
+        pred_df = pd.read_csv(pred_path)
+        ytrue   = pred_df["y_true"].values.astype(int)
+        yprob   = pred_df["y_prob"].values.astype(float)
+        meta_cols = [c for c in pred_df.columns if c not in ("y_true", "y_prob")]
+        eval_df   = pred_df[meta_cols]
+
+        sg = compute_subgroup_metrics(ytrue, yprob, eval_df)
+
+        rows = [{"subgroup": k, **v} for k, v in sg.items()]
+        tbl  = pd.DataFrame(rows, columns=["subgroup"] + METRICS)
+        out  = TABLES_DIR / f"{model_name}_metrics.csv"
+        tbl.to_csv(out, index=False)
+        auroc = sg.get("overall", {}).get("AUROC", float("nan"))
+        LOG.info(f"  {model_name} overall AUROC={auroc:.4f} → {out.name}")
+    except Exception as e:
+        LOG.error(f"  evaluate_model({model_name}) FAILED: {e}", exc_info=True)
+
+def evaluate_all():
+    LOG.info("Evaluating all models...")
+    for model_name in ALL_MODELS:
+        evaluate_model(model_name)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PLOTTING
+# ══════════════════════════════════════════════════════════════════════════════
+
+def make_calibration_pdf(model_name):
+    pred_path = PREDICTIONS_DIR / f"{model_name}_predictions.csv"
+    if not pred_path.is_file():
+        LOG.warning(f"  [SKIP] no predictions for calibration plot ({model_name})")
+        return
+    try:
+        pdf   = pd.read_csv(pred_path)
+        ytrue = pdf["y_true"].values.astype(int)
+        yprob = pdf["y_prob"].values.astype(float)
+
+        fig, ax = plt.subplots(figsize=(6, 5))
+        ax.plot([0, 1], [0, 1], "k--", lw=0.8, label="Perfect")
+
+        try:
+            pt, pp = calibration_curve(ytrue, yprob, n_bins=10, strategy="quantile")
+            ax.plot(pp, pt, "o-", lw=1.5, label="Overall")
+        except Exception as e:
+            LOG.warning(f"  Calibration overall curve failed for {model_name}: {e}")
+
+        if "sex" in pdf.columns:
+            for sex_val, color, ls in [
+                ("Male",   "#1f77b4", "--"),
+                ("Female", "#e377c2", ":"),
+                ("Other",  "#2ca02c", "-."),
+            ]:
+                mask = (pdf["sex"] == sex_val).values
+                if mask.sum() > 20:
+                    try:
+                        pt2, pp2 = calibration_curve(
+                            ytrue[mask], yprob[mask], n_bins=8, strategy="quantile")
+                        ax.plot(pp2, pt2, lw=1.2, color=color, ls=ls, label=sex_val)
+                    except Exception:
+                        pass
+
+        ax.set_xlabel("Mean predicted probability")
+        ax.set_ylabel("Fraction positive")
+        ax.set_title(f"Calibration — {MODEL_DISP.get(model_name, model_name)}")
+        ax.legend(fontsize=8)
+        fig.tight_layout()
+        out = PLOTS_DIR / f"{model_name}_calibration.pdf"
+        fig.savefig(out, bbox_inches="tight")
+        plt.close(fig)
+        LOG.info(f"  {out.name}")
+    except Exception as e:
+        LOG.error(f"  make_calibration_pdf({model_name}) FAILED: {e}", exc_info=True)
+
+def make_metrics_comparison_pdf():
+    records = []
+    for model_name in ALL_MODELS:
+        p = TABLES_DIR / f"{model_name}_metrics.csv"
+        if not p.is_file():
+            continue
+        df = pd.read_csv(p)
+        row_overall = df[df["subgroup"] == "overall"]
+        if len(row_overall) == 0:
+            continue
+        rec = {"model": MODEL_DISP.get(model_name, model_name)}
+        for m in ["AUROC", "AUPRG"]:
+            if m in row_overall.columns:
+                rec[m] = float(row_overall[m].iloc[0])
+        records.append(rec)
+
+    if not records:
+        LOG.warning("  No metric tables found — skipping metrics comparison plot")
+        return
+
+    try:
+        comp = pd.DataFrame(records)
+        metrics_to_plot = [m for m in ["AUROC", "AUPRG"] if m in comp.columns]
+        x     = np.arange(len(comp))
+        width = 0.35
+        fig, ax = plt.subplots(figsize=(max(6, len(comp) * 2), 4))
+        for i, m in enumerate(metrics_to_plot):
+            offset = (i - len(metrics_to_plot) / 2 + 0.5) * width
+            bars = ax.bar(x + offset, comp[m], width, label=m)
+            ax.bar_label(bars, fmt="%.3f", fontsize=7, padding=2)
+        ax.set_xticks(x)
+        ax.set_xticklabels(comp["model"])
+        ax.set_ylabel("Score")
+        ax.set_title("Model Comparison — Overall AUROC / AUPRG")
+        ax.legend()
+        ax.set_ylim(0, 1.15)
+        fig.tight_layout()
+        out = PLOTS_DIR / "metrics_comparison.pdf"
+        fig.savefig(out, bbox_inches="tight")
+        plt.close(fig)
+        LOG.info(f"  {out.name}")
+    except Exception as e:
+        LOG.error(f"  make_metrics_comparison_pdf FAILED: {e}", exc_info=True)
+
+def make_heatmap_pdf(metric, model_name, global_bounds):
+    p = TABLES_DIR / f"{model_name}_metrics.csv"
+    if not p.is_file():
+        LOG.warning(f"  [SKIP] no metric table for {model_name}")
+        return
+    try:
+        import matplotlib.colors as mcolors
+        df = pd.read_csv(p).set_index("subgroup")
+        if metric not in df.columns:
+            LOG.warning(f"  [SKIP] {metric} not in {p.name}")
+            return
+
+        # Build ordered column list from subgroups present in the CSV
+        present = set(df.index.tolist())
+        ordered = [sg for sg in HEATMAP_COL_ORDER if sg in present]
+        # Append any subgroups not in HEATMAP_COL_ORDER
+        ordered += [sg for sg in df.index if sg not in set(HEATMAP_COL_ORDER)]
+
+        values = df.loc[ordered, metric].values.astype(float)  # shape (n_cols,)
+        col_labels = [HEATMAP_COL_LABELS.get(sg, sg) for sg in ordered]
+        n_cols = len(ordered)
+        n_rows = 1
+        row_labels = ["DST"]
+
+        grid = values.reshape(1, n_cols)
+        valid = grid[~np.isnan(grid)]
+
+        if valid.size == 0:
+            LOG.warning(f"  [SKIP] {metric} {model_name}: all NaN")
+            return
+
+        vmin, vmax = global_bounds.get(metric, (float("nan"), float("nan")))
+        if np.isnan(vmin):
+            vmin, vmax = float(valid.min()), float(valid.max())
+        if np.isclose(vmin, vmax):
+            vmin -= 0.01; vmax += 0.01
+
+        cmap_name = METRIC_CMAPS.get(metric, "rocket")
+        cmap_obj  = plt.get_cmap(cmap_name)
+        norm      = mcolors.Normalize(vmin=vmin, vmax=vmax)
+
+        NAN_COLOR = "#d0d0d0"
+        CELL_W, CELL_H, PAD = 1.4, 0.9, 1.2
+        fig_w = max(4.0, n_cols * CELL_W + PAD)
+        fig_h = max(1.5, n_rows * CELL_H + PAD)
+        fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+
+        for r in range(n_rows):
+            for c in range(n_cols):
+                val = grid[r, c]
+                if np.isnan(val):
+                    face, txt, tc = NAN_COLOR, "N/A", "#888888"
+                else:
+                    face = cmap_obj(norm(val))
+                    txt  = f"{val:.4f}"
+                    lum  = 0.299 * face[0] + 0.587 * face[1] + 0.114 * face[2]
+                    tc   = "black" if lum > 0.45 else "white"
+                ax.add_patch(plt.Rectangle(
+                    [c, n_rows - r - 1], 1, 1, color=face, ec="white", lw=1.5))
+                ax.text(c + 0.5, n_rows - r - 0.5, txt,
+                        ha="center", va="center", fontsize=9,
+                        color=tc, fontweight="bold")
+
+        ax.set_xlim(0, n_cols); ax.set_ylim(0, n_rows)
+        ax.set_xticks([c + 0.5 for c in range(n_cols)])
+        ax.set_xticklabels(col_labels, rotation=35, ha="right", fontsize=9)
+        ax.set_yticks([r + 0.5 for r in range(n_rows)])
+        ax.set_yticklabels(list(reversed(row_labels)), fontsize=9)
+        ax.tick_params(length=0)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+
+        sm = plt.cm.ScalarMappable(cmap=cmap_obj, norm=norm)
+        sm.set_array([])
+        cbar = fig.colorbar(sm, ax=ax, fraction=0.035, pad=0.02)
+        cbar.ax.tick_params(labelsize=8)
+
+        ax.set_title(f"{metric} — {MODEL_DISP.get(model_name, model_name)}",
+                     fontsize=11, fontweight="bold", pad=10)
+        fig.tight_layout()
+        out = PLOTS_DIR / f"{metric}_{model_name}.pdf"
+        fig.savefig(out, bbox_inches="tight")
+        plt.close(fig)
+        LOG.info(f"  {out.name}")
+    except Exception as e:
+        LOG.error(f"  make_heatmap_pdf({metric}, {model_name}) FAILED: {e}", exc_info=True)
+
+
+def make_all_heatmaps():
+    LOG.info("Generating heatmaps...")
+    global_bounds: dict = {}
+    for metric in HEATMAP_METRICS:
+        all_vals: list = []
+        for model_name in ALL_MODELS:
+            p = TABLES_DIR / f"{model_name}_metrics.csv"
+            if not p.is_file():
+                continue
+            try:
+                df = pd.read_csv(p).set_index("subgroup")
+                if metric in df.columns:
+                    all_vals.extend(df[metric].dropna().tolist())
+            except Exception:
+                pass
+        if all_vals:
+            g_min, g_max = float(np.min(all_vals)), float(np.max(all_vals))
+            if np.isclose(g_min, g_max):
+                g_min -= 0.01; g_max += 0.01
+            global_bounds[metric] = (g_min, g_max)
+            LOG.info(f"  {metric}: global range [{g_min:.4f}, {g_max:.4f}]")
+    for metric in HEATMAP_METRICS:
+        for model_name in ALL_MODELS:
+            make_heatmap_pdf(metric, model_name, global_bounds)
+
+
+def generate_all_figures():
+    LOG.info("Generating figures...")
+    for model_name in ALL_MODELS:
+        make_calibration_pdf(model_name)
+    make_metrics_comparison_pdf()
+    make_all_heatmaps()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SMOKE TEST
+# ══════════════════════════════════════════════════════════════════════════════
+
+def run_smoke_test(raw_df, has_gpu):
+    LOG.info("=" * 60)
+    LOG.info("SMOKE TEST")
+    LOG.info("=" * 60)
+    failed = []
+
+    # 1. Import checks
+    for name, stmt in [
+        ("pandas",     "import pandas"),
+        ("numpy",      "import numpy"),
+        ("matplotlib", "import matplotlib"),
+        ("seaborn",    "import seaborn"),
+        ("sklearn",    "import sklearn"),
+        ("xgboost",    "import xgboost"),
+        ("torch",      "import torch"),
+        ("tabpfn",     "import tabpfn"),
+    ]:
+        try:
+            exec(stmt, {})
+            LOG.info(f"  import {name}: OK")
+        except ImportError as e:
+            LOG.error(f"  import {name}: MISSING — {e}")
+            failed.append(f"import_{name}")
+
+    # 2. Mini LR (15 rows)
+    LOG.info("Mini LR training...")
+    mini = raw_df.head(20).copy()
+    if mini[TARGET_COL].nunique() < 2:
+        mini.loc[mini.index[0], TARGET_COL] = 1 - mini.loc[mini.index[0], TARGET_COL]
+    try:
+        mini_fdf = prepare_feature_df(mini)
+        Xtr, Xte, ytr, yte, _ = do_train_test_split(mini, mini_fdf, smoke_test=True)
+        clf = Pipeline([
+            ("p", build_sklearn_preprocessor(Xtr)),
+            ("m", LogisticRegression(max_iter=50)),
+        ])
+        clf.fit(Xtr, ytr)
+        _ = clf.predict_proba(Xte)[:, 1]
+        LOG.info("  LR: OK")
+    except Exception as e:
+        LOG.error(f"  LR mini: {e}")
+        failed.append("lr_mini")
+
+    # 3. TabPFN import + instantiation check
+    LOG.info("TabPFN import check...")
+    try:
+        if not _TABPFN_AVAILABLE:
+            raise ImportError("tabpfn not installed")
+        _ = _make_tabpfn("cpu", n_est=1, seed=42, ignore_limits=True)
+        LOG.info("  TabPFN: OK (import + instantiate)")
+    except Exception as e:
+        LOG.error(f"  TabPFN: {e}")
+        failed.append("tabpfn_import")
+
+    # 4. FT-Transformer import + model instantiation check only
+    LOG.info("FT-Transformer import + instantiate check...")
+    try:
+        if not _TORCH_AVAILABLE:
+            raise ImportError("torch not installed")
+        mini_fdf = prepare_feature_df(mini)
+        cat_c = mini_fdf.select_dtypes(
+            include=["object", "string", "category", "bool"]).columns.tolist()
+        num_c = [c for c in mini_fdf.columns if c not in cat_c]
+        nm, nmu, nsd, cmap = fit_ftt_preprocessors(mini_fdf.head(10), num_c, cat_c)
+        _ = FTTransformerBinary(
+            n_num=len(num_c),
+            cat_cards=[len(cmap[c]) for c in cat_c],
+            d_token=FT_SMALL_CONFIG["d_token"],
+            n_layers=FT_SMALL_CONFIG["n_layers"],
+            n_heads=FT_SMALL_CONFIG["n_heads"],
+            dropout=FT_SMALL_CONFIG["dropout"],
+        )
+        LOG.info("  FT-Transformer: OK (import + instantiate)")
+    except Exception as e:
+        LOG.error(f"  FT-Transformer: {e}")
+        failed.append("ftt_import")
+
+    # Summary banner
+    device_label = (f"GPU ({torch.cuda.get_device_name(0)})"
+                    if has_gpu and _TORCH_AVAILABLE else "CPU")
+    ft_cfg   = FT_BIG_CONFIG if has_gpu else FT_SMALL_CONFIG
+    ft_label = (f"{'BIG' if has_gpu else 'SMALL'} "
+                f"(epochs={ft_cfg['epochs']}, d_token={ft_cfg['d_token']}, "
+                f"batch={ft_cfg['batch_size']})")
+    est_h = "~2h" if has_gpu else "~4h"
+
+    print()
+    print("=" * 60)
+    if not failed:
+        print("SMOKE TEST PASSED")
+        print(f"Device:             {device_label}")
+        print(f"TabPFN:             250 rows max")
+        print(f"FT-Transformer:     {ft_label}")
+        print(f"Estimated full run: {est_h}")
+        print("=" * 60)
+    else:
+        print("SMOKE TEST FAILED")
+        print(f"Failed:             {failed}")
+        print("Check megascript.log for details.")
+        print("=" * 60)
+    print()
+    return len(failed) == 0
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PHASE RUNNER
+# ══════════════════════════════════════════════════════════════════════════════
+
+def run_phase(name, fn, *args, **kwargs):
+    LOG.info(f"\n{'='*60}\n{name}\n{'='*60}")
+    t0 = time.monotonic()
+    try:
+        fn(*args, **kwargs)
+        LOG.info(f"{name}: COMPLETE ({time.monotonic()-t0:.1f}s)")
+    except Exception as e:
+        LOG.error(f"{name}: FAILED after {time.monotonic()-t0:.1f}s — {e}", exc_info=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MAIN
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="MSC Megascript — Full Fairness-Aware ML Pipeline"
+    )
+    parser.add_argument(
+        "--smoke-only", action="store_true",
+        help="Run smoke test only (verify environment), then exit.",
+    )
+    parser.add_argument(
+        "--test-rows", type=int, default=None, metavar="N",
+        help="Cap input data to N rows for a fast end-to-end test (e.g. --test-rows 100). "
+             "Forces small FT-Transformer config and TabPFN max_rows=N//2.",
+    )
+    parser.add_argument(
+        "--phases", nargs="+",
+        choices=["train", "eval", "plot"],
+        default=["train", "eval", "plot"],
+        metavar="PHASE",
+        help="Phases to run: train, eval, plot (default: all three). "
+             "Example: --phases train eval",
+    )
+    args = parser.parse_args()
+
+    LOG.info("MSC Megascript starting")
+    make_output_dirs()
+
+    has_gpu = detect_gpu()
+    LOG.info(f"TABPFN_MAX_ROWS : 250")
+    LOG.info(f"FT_CONFIG       : {'BIG' if has_gpu else 'SMALL'}")
+    LOG.info(f"PHASES          : {args.phases}")
+
+    csv_path = discover_csv()
+    raw_df   = pd.read_csv(csv_path, skipinitialspace=True)
+    raw_df.columns = raw_df.columns.str.strip()
+    for col in raw_df.select_dtypes(include=["object", "string"]).columns:
+        raw_df[col] = raw_df[col].str.strip()
+
+    # Normalize sex column: anything other than "Male"/"Female" → "Other"
+    if "sex" in raw_df.columns:
+        raw_df["sex"] = raw_df["sex"].apply(
+            lambda v: v if v in ("Male", "Female") else "Other"
+        )
+
+    raw_df[TARGET_COL] = raw_df[TARGET_COL].astype(int)
+    validate_csv(raw_df)
+    LOG.info(f"Input: {len(raw_df)} rows, {len(raw_df.columns)} columns")
+    LOG.info(f"Target column  : {TARGET_COL}")
+    LOG.info(f"Dropped (ID)   : {sorted(ID_COLS & set(raw_df.columns))}")
+    feat_cols = [c for c in raw_df.columns if c not in (ID_COLS | {TARGET_COL})]
+    LOG.info(f"Feature columns: {len(feat_cols)} — {feat_cols}")
+
+    # --test-rows: cap data and force small settings for a fast end-to-end check
+    test_mode = args.test_rows is not None
+    if test_mode:
+        n = args.test_rows
+        raw_df = raw_df.head(n).copy()
+        if raw_df[TARGET_COL].nunique() < 2:
+            raw_df.loc[raw_df.index[0], TARGET_COL] = 1 - raw_df.loc[raw_df.index[0], TARGET_COL]
+        LOG.info(f"--test-rows {n}: capped to {len(raw_df)} rows, forcing SMALL FT config, "
+                 f"TabPFN max_rows={max(n // 2, 10)}")
+        global FT_BIG_CONFIG
+        FT_BIG_CONFIG = FT_SMALL_CONFIG.copy()
+        has_gpu = False
+
+    smoke_ok = run_smoke_test(raw_df, has_gpu)
+
+    if args.smoke_only:
+        LOG.info("--smoke-only: exiting")
+        sys.exit(0 if smoke_ok else 1)
+
+    if not smoke_ok:
+        LOG.warning("Smoke test had failures — continuing (some phases may fail)")
+
+    phases       = set(args.phases)
+    tabpfn_max   = max(args.test_rows // 2, 10) if test_mode else 250
+
+    if "train" in phases:
+        run_phase("Phase 1a: LR + XGB Training",
+                  train_lr_xgb, raw_df, smoke_test=False)
+        run_phase("Phase 1b: TabPFN Training",
+                  train_tabpfn, raw_df, has_gpu,
+                  smoke_test=False, max_rows=tabpfn_max)
+        run_phase("Phase 1c: FT-Transformer Training",
+                  train_fttransformer, raw_df, has_gpu, smoke_test=False)
+
+    if "eval" in phases:
+        run_phase("Phase 2: Evaluation", evaluate_all)
+
+    if "plot" in phases:
+        run_phase("Phase 3: Figure Generation", generate_all_figures)
+
+    LOG.info("=" * 60)
+    LOG.info("MEGASCRIPT COMPLETE")
+    LOG.info(f"Results → {RESULTS_DIR}")
+    LOG.info("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

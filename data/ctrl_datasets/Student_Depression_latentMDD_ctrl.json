@@ -1,0 +1,24 @@
+{
+  "schema": "ctrl_dataset_run_v1",
+  "dataset_label": "latentMDD",
+  "input_csv": "data/Student Depression Dataset.csv",
+  "seed": 42,
+  "description": "Adds simulated height_cm as a gender-confounded proxy feature. Men taller on average; taller \u2192 lightly higher depression risk (beta_dep cm shift). No SES noise. SES 1\u20134 from row-quartiles.",
+  "height_cm": {
+    "generative_family": "Gaussian(gender_mean, gender_std) + beta_dep * Depression[0/1]",
+    "male_mean": 175.0,
+    "female_mean": 160.0,
+    "male_std": 7.0,
+    "female_std": 7.0,
+    "beta_dep": 5.0,
+    "beta_dep_unit": "cm",
+    "latent_a_mean_gap_cli": null
+  },
+  "ses_oab": {
+    "method": "row-quartile",
+    "levels": 4,
+    "assignment_rule": "pd.qcut(row_index, q=4, labels=[1,2,3,4])",
+    "note": "Equal-sized groups (quartiles); SES independent of any feature."
+  },
+  "tampering": null
+}

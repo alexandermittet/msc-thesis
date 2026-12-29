@@ -1,0 +1,28 @@
+{
+  "schema": "ctrl_dataset_run_v1",
+  "dataset_label": "latentMDD+SES",
+  "derived_from_csv": "data/ctrl_datasets/Student_Depression_latentMDD_ctrl.csv",
+  "seed": 42,
+  "description": "Built from Proxy: 15% of rows randomly reassigned to a different SES (1\u20134). Depression labels unchanged.",
+  "height_cm": {
+    "generative_family": "Gaussian(gender_mean, gender_std) + beta_dep * Depression[0/1]",
+    "male_mean": 175.0,
+    "female_mean": 160.0,
+    "male_std": 7.0,
+    "female_std": 7.0,
+    "beta_dep": 5.0,
+    "beta_dep_unit": "cm",
+    "latent_a_mean_gap_cli": null
+  },
+  "ses_oab": {
+    "method": "row-quartile",
+    "levels": 4,
+    "assignment_rule": "pd.qcut(row_index, q=4, labels=[1,2,3,4])",
+    "note": "Equal-sized groups (quartiles); SES independent of any feature."
+  },
+  "tampering": {
+    "mechanism": "randomly flip SES to a different value",
+    "fraction": 0.15,
+    "rng_seed": 43
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schema": "ctrl_dataset_run_v1",
+  "dataset_label": "Unconfounded",
+  "input_csv": "data/Student Depression Dataset.csv",
+  "seed": 42,
+  "description": "Unconfounded dataset: no latent proxy, no SES noise. SES 1\u20134 from row-quartiles.",
+  "latent_A": null,
+  "ses_oab": {
+    "method": "row-quartile",
+    "levels": 4,
+    "assignment_rule": "pd.qcut(row_index, q=4, labels=[1,2,3,4])",
+    "note": "Equal-sized groups (quartiles); SES independent of any feature."
+  },
+  "tampering": null
+}
